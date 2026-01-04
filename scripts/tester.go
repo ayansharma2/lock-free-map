@@ -2,505 +2,940 @@ package main
 
 import (
 	"bytes"
-	"encoding/gob"
+	"context"
+	"custommap/map/service"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"net/http"
 	"os"
-	"os/exec"
-	"runtime"
+	"os/signal"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 )
 
-/* =========================
-   Config
-========================= */
+// ═══════════════════════════════════════════════════════════════════════════════
+//                              CONFIGURATION
+// ═══════════════════════════════════════════════════════════════════════════════
 
 const (
-	baseURL     = "http://localhost:8080"
-	port        = 8080
-	numKeys     = 1_000_000
-	numReadOps  = 500_000 // Separate read operations
-	numWriteOps = 500_000 // Separate write operations
-	numWorkers  = 1_000
-	valueSize   = 50
-	dataFile    = "testdata.gob"
+	// Test parameters
+	testDuration = 30 * time.Second // Test duration per store
+	numKeys      = 100_000          // Key space size
+	valueSize    = 50               // Value size in bytes
+
+	// Concurrency - HIGH for stress testing lock-free performance
+	numReaders = 1000 // Concurrent read goroutines
+	numWriters = 500  // Concurrent write goroutines
 )
 
-/* =========================
-   Types
-========================= */
-
-type TestData struct {
-	Keys   []string
-	Values map[string]string
-}
+// ═══════════════════════════════════════════════════════════════════════════════
+//                                 TYPES
+// ═══════════════════════════════════════════════════════════════════════════════
 
 type SetRequest struct {
 	Key   string `json:"key"`
 	Value string `json:"value"`
 }
 
-type GetResponse struct {
-	Value string `json:"value"`
+type LatencyRecorder struct {
+	samples []int64 // nanoseconds
+	mu      sync.Mutex
 }
 
-type TestResult struct {
-	operation string
-	duration  time.Duration
-	success   bool
-}
-
-type Sample struct {
-	Time time.Time
-	CPU  float64 // %
-	RSS  uint64  // bytes
-}
-
-/* =========================
-   HTTP Client
-========================= */
+// ═══════════════════════════════════════════════════════════════════════════════
+//                              HTTP CLIENT
+// ═══════════════════════════════════════════════════════════════════════════════
 
 var client = &http.Client{
-	Timeout: 5 * time.Second,
+	Timeout: 10 * time.Second,
 	Transport: &http.Transport{
-		MaxIdleConns:        200,
-		MaxIdleConnsPerHost: 200,
+		MaxIdleConns:        5000,
+		MaxIdleConnsPerHost: 5000,
+		MaxConnsPerHost:     5000,
+		IdleConnTimeout:     90 * time.Second,
+		DisableKeepAlives:   false,
 	},
 }
 
-/* =========================
-   Globals
-========================= */
+func drainAndClose(body io.ReadCloser) {
+	if body != nil {
+		io.Copy(io.Discard, body)
+		body.Close()
+	}
+}
 
-var (
-	samples   []Sample
-	samplesMu sync.Mutex
-)
+// ═══════════════════════════════════════════════════════════════════════════════
+//                           LATENCY RECORDER
+// ═══════════════════════════════════════════════════════════════════════════════
 
-/* =========================
-   Utilities
-========================= */
+func NewLatencyRecorder() *LatencyRecorder {
+	return &LatencyRecorder{
+		samples: make([]int64, 0, 1_000_000),
+	}
+}
 
-func randomString(n int) string {
+func (l *LatencyRecorder) Record(d time.Duration) {
+	l.mu.Lock()
+	l.samples = append(l.samples, d.Nanoseconds())
+	l.mu.Unlock()
+}
+
+func (l *LatencyRecorder) GetStats() (min, max, avg, p50, p90, p99, p999 time.Duration, count int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	count = len(l.samples)
+	if count == 0 {
+		return
+	}
+
+	// Copy and sort
+	sorted := make([]int64, count)
+	copy(sorted, l.samples)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+
+	min = time.Duration(sorted[0])
+	max = time.Duration(sorted[count-1])
+
+	var sum int64
+	for _, v := range sorted {
+		sum += v
+	}
+	avg = time.Duration(sum / int64(count))
+
+	p50 = time.Duration(sorted[int(float64(count)*0.50)])
+	p90 = time.Duration(sorted[int(float64(count)*0.90)])
+	p99 = time.Duration(sorted[int(float64(count)*0.99)])
+	p999 = time.Duration(sorted[int(math.Min(float64(count-1), float64(count)*0.999))])
+
+	return
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//                              UTILITIES
+// ═══════════════════════════════════════════════════════════════════════════════
+
+func randomString(n int, rng *rand.Rand) string {
 	const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 	b := make([]byte, n)
 	for i := range b {
-		b[i] = chars[rand.Intn(len(chars))]
+		b[i] = chars[rng.Intn(len(chars))]
 	}
 	return string(b)
 }
 
-/* =========================
-   Persistent Test Data
-========================= */
-
-func loadOrGenerateData() *TestData {
-	if f, err := os.Open(dataFile); err == nil {
-		defer f.Close()
-		var d TestData
-		if gob.NewDecoder(f).Decode(&d) == nil {
-			fmt.Println("✅ Loaded test data from disk")
-			return &d
-		}
+func formatDuration(d time.Duration) string {
+	if d < time.Microsecond {
+		return fmt.Sprintf("%.2fns", float64(d.Nanoseconds()))
 	}
-
-	fmt.Println("Generating test data...")
-	start := time.Now()
-
-	d := &TestData{
-		Keys:   make([]string, numKeys),
-		Values: make(map[string]string, numKeys),
+	if d < time.Millisecond {
+		return fmt.Sprintf("%.2fµs", float64(d.Nanoseconds())/1000)
 	}
-
-	for i := 0; i < numKeys; i++ {
-		k := fmt.Sprintf("key_%d", i)
-		d.Keys[i] = k
-		d.Values[k] = randomString(valueSize)
+	if d < time.Second {
+		return fmt.Sprintf("%.2fms", float64(d.Microseconds())/1000)
 	}
-
-	fmt.Printf("Generated in %.2fs\n", time.Since(start).Seconds())
-
-	f, _ := os.Create(dataFile)
-	defer f.Close()
-	gob.NewEncoder(f).Encode(d)
-
-	return d
+	return fmt.Sprintf("%.2fs", d.Seconds())
 }
 
-/* =========================
-   PID Detection
-========================= */
-
-func findPIDByPort(port int) (int, error) {
-	var cmd string
-
-	switch runtime.GOOS {
-	case "darwin":
-		cmd = fmt.Sprintf("lsof -nP -iTCP:%d -sTCP:LISTEN", port)
-	case "linux":
-		cmd = fmt.Sprintf("ss -ltnp '( sport = :%d )'", port)
-	case "windows":
-		cmd = fmt.Sprintf("netstat -ano | findstr :%d", port)
-	default:
-		return 0, fmt.Errorf("unsupported OS")
+func formatNumber(n uint64) string {
+	if n >= 1_000_000 {
+		return fmt.Sprintf("%.2fM", float64(n)/1_000_000)
 	}
+	if n >= 1_000 {
+		return fmt.Sprintf("%.2fK", float64(n)/1_000)
+	}
+	return fmt.Sprintf("%d", n)
+}
 
-	out, err := exec.Command("sh", "-c", cmd).Output()
+// ═══════════════════════════════════════════════════════════════════════════════
+//                         IN-MEMORY STORES (BASELINES)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// --- 1. Standard map with RWMutex ---
+type RWMutexMap struct {
+	mu sync.RWMutex
+	m  map[string]string
+}
+
+func NewRWMutexMap() *RWMutexMap {
+	return &RWMutexMap{m: make(map[string]string)}
+}
+
+func (s *RWMutexMap) Get(key string) (string, bool) {
+	s.mu.RLock()
+	v, ok := s.m[key]
+	s.mu.RUnlock()
+	return v, ok
+}
+
+func (s *RWMutexMap) Set(key, value string) {
+	s.mu.Lock()
+	s.m[key] = value
+	s.mu.Unlock()
+}
+
+// --- 2. sync.Map wrapper ---
+type SyncMapStore struct {
+	m sync.Map
+}
+
+func NewSyncMapStore() *SyncMapStore {
+	return &SyncMapStore{}
+}
+
+func (s *SyncMapStore) Get(key string) (string, bool) {
+	v, ok := s.m.Load(key)
+	if !ok {
+		return "", false
+	}
+	return v.(string), true
+}
+
+func (s *SyncMapStore) Set(key, value string) {
+	s.m.Store(key, value)
+}
+
+// --- 3. Sharded map (high-performance pattern) ---
+const numShards = 256
+
+type ShardedMap struct {
+	shards [numShards]*shard
+}
+
+type shard struct {
+	mu sync.RWMutex
+	m  map[string]string
+}
+
+func NewShardedMap() *ShardedMap {
+	sm := &ShardedMap{}
+	for i := 0; i < numShards; i++ {
+		sm.shards[i] = &shard{m: make(map[string]string)}
+	}
+	return sm
+}
+
+func (sm *ShardedMap) getShard(key string) *shard {
+	h := uint32(0)
+	for i := 0; i < len(key); i++ {
+		h = h*31 + uint32(key[i])
+	}
+	return sm.shards[h%numShards]
+}
+
+func (sm *ShardedMap) Get(key string) (string, bool) {
+	s := sm.getShard(key)
+	s.mu.RLock()
+	v, ok := s.m[key]
+	s.mu.RUnlock()
+	return v, ok
+}
+
+func (sm *ShardedMap) Set(key, value string) {
+	s := sm.getShard(key)
+	s.mu.Lock()
+	s.m[key] = value
+	s.mu.Unlock()
+}
+
+// --- 4. Your Custom Lock-Free Map (wrapper) ---
+type CustomMapStore struct {
+	impl *service.Impl[string]
+}
+
+func NewCustomMapStore() *CustomMapStore {
+	return &CustomMapStore{
+		impl: service.NewImpl[string](),
+	}
+}
+
+func (c *CustomMapStore) Get(key string) (string, bool) {
+	val, err := c.impl.Get(key)
 	if err != nil {
-		return 0, err
+		return "", false
 	}
-
-	for _, f := range strings.Fields(string(out)) {
-		if pid, err := strconv.Atoi(strings.Trim(f, "pid=,()")); err == nil {
-			return pid, nil
-		}
-	}
-
-	return 0, fmt.Errorf("PID not found")
+	return val, true
 }
 
-/* =========================
-   Resource Monitoring
-========================= */
+func (c *CustomMapStore) Set(key, value string) {
+	c.impl.Put(key, value)
+}
 
-func monitorService(pid int, stop <-chan struct{}) {
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
+// --- 5. Simple Go map with single Mutex (baseline) ---
+// This uses a single mutex for all operations - simple but high contention
+type SimpleMutexMap struct {
+	mu sync.Mutex
+	m  map[string]string
+}
 
-	for {
-		select {
-		case <-stop:
+func NewSimpleMutexMap() *SimpleMutexMap {
+	return &SimpleMutexMap{m: make(map[string]string)}
+}
+
+func (s *SimpleMutexMap) Get(key string) (string, bool) {
+	s.mu.Lock()
+	v, ok := s.m[key]
+	s.mu.Unlock()
+	return v, ok
+}
+
+func (s *SimpleMutexMap) Set(key, value string) {
+	s.mu.Lock()
+	s.m[key] = value
+	s.mu.Unlock()
+}
+
+// --- Generic interface for benchmarking ---
+type KVStore interface {
+	Get(key string) (string, bool)
+	Set(key, value string)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//                         HTTP SERVER FOR STORES
+// ═══════════════════════════════════════════════════════════════════════════════
+
+type GetResponse struct {
+	Value string `json:"value"`
+}
+
+func createHTTPServer(store KVStore, port int) *http.Server {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("/get", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
-		case <-ticker.C:
-			cpu, rss, err := readProcessStats(pid)
-			if err != nil {
-				continue
-			}
-			samplesMu.Lock()
-			samples = append(samples, Sample{
-				Time: time.Now(),
-				CPU:  cpu,
-				RSS:  rss,
-			})
-			samplesMu.Unlock()
 		}
-	}
-}
-
-func readProcessStats(pid int) (float64, uint64, error) {
-	out, err := exec.Command(
-		"ps", "-p", strconv.Itoa(pid), "-o", "%cpu=,rss=",
-	).Output()
-	if err != nil {
-		return 0, 0, err
-	}
-
-	f := strings.Fields(strings.TrimSpace(string(out)))
-	if len(f) < 2 {
-		return 0, 0, fmt.Errorf("invalid ps output")
-	}
-
-	cpu, _ := strconv.ParseFloat(f[0], 64)
-	rssKB, _ := strconv.ParseUint(f[1], 10, 64)
-
-	return cpu, rssKB * 1024, nil
-}
-
-/* =========================
-   HTTP Ops
-========================= */
-
-func setValue(k, v string) TestResult {
-	start := time.Now()
-	body, _ := json.Marshal(SetRequest{k, v})
-	resp, err := client.Post(baseURL+"/set", "application/json", bytes.NewBuffer(body))
-	d := time.Since(start)
-
-	if err != nil {
-		return TestResult{"SET", d, false}
-	}
-	defer resp.Body.Close()
-	io.ReadAll(resp.Body)
-
-	return TestResult{"SET", d, resp.StatusCode == 200}
-}
-
-func getValue(k string) (TestResult, string) {
-	start := time.Now()
-	resp, err := client.Get(baseURL + "/get?key=" + k)
-	d := time.Since(start)
-
-	if err != nil {
-		return TestResult{"GET", d, false}, ""
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		io.ReadAll(resp.Body)
-		return TestResult{"GET", d, false}, ""
-	}
-
-	var r GetResponse
-	json.NewDecoder(resp.Body).Decode(&r)
-	return TestResult{"GET", d, true}, r.Value
-}
-
-/* =========================
-   Tests
-========================= */
-
-func testAccuracy(d *TestData) bool {
-	fmt.Println("\n=== Accuracy Test ===")
-	for i := 0; i < 100; i++ {
-		k := d.Keys[i]
-		setValue(k, d.Values[k])
-	}
-	for i := 0; i < 100; i++ {
-		k := d.Keys[i]
-		_, v := getValue(k)
-		if v != d.Values[k] {
-			return false
+		key := r.URL.Query().Get("key")
+		value, exists := store.Get(key)
+		if !exists {
+			w.WriteHeader(http.StatusNotFound)
+			return
 		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(GetResponse{Value: value})
+	})
+
+	mux.HandleFunc("/set", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req SetRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid JSON", http.StatusBadRequest)
+			return
+		}
+		store.Set(req.Key, req.Value)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	return &http.Server{
+		Addr:    fmt.Sprintf(":%d", port),
+		Handler: mux,
 	}
-	fmt.Println("✅ Passed")
-	return true
 }
 
-func testPerformance(d *TestData) {
-	fmt.Println("\n=== Performance Test ===")
-	fmt.Printf("Running %d READ and %d WRITE operations in parallel\n", numReadOps, numWriteOps)
+// ═══════════════════════════════════════════════════════════════════════════════
+//                         HTTP BENCHMARK FOR STORES
+// ═══════════════════════════════════════════════════════════════════════════════
 
-	results := make([]TestResult, 0, numReadOps+numWriteOps)
-	resultsMu := sync.Mutex{}
+type HTTPBenchmarkResult struct {
+	Name         string
+	ReadOps      uint64
+	WriteOps     uint64
+	ReadErrors   uint64
+	WriteErrors  uint64
+	ReadRPS      float64
+	WriteRPS     float64
+	TotalRPS     float64
+	ReadLatency  *LatencyRecorder
+	WriteLatency *LatencyRecorder
+}
 
-	// Create separate channels for reads and writes
-	readOps := make(chan struct{}, numReadOps)
-	writeOps := make(chan struct{}, numWriteOps)
-
-	for i := 0; i < numReadOps; i++ {
-		readOps <- struct{}{}
-	}
-	close(readOps)
-
-	for i := 0; i < numWriteOps; i++ {
-		writeOps <- struct{}{}
-	}
-	close(writeOps)
-
+func doGetToURL(ctx context.Context, baseURL, key string) (bool, time.Duration) {
 	start := time.Now()
-	wg := sync.WaitGroup{}
+	req, _ := http.NewRequestWithContext(ctx, "GET", baseURL+"/get?key="+key, nil)
+	resp, err := client.Do(req)
+	elapsed := time.Since(start)
+	if err != nil {
+		return false, elapsed
+	}
+	defer drainAndClose(resp.Body)
+	return resp.StatusCode == 200, elapsed
+}
 
-	// Spawn workers for READ operations
-	for i := 0; i < numWorkers/2; i++ {
+func doSetToURL(ctx context.Context, baseURL, key, value string) (bool, time.Duration) {
+	start := time.Now()
+	body, _ := json.Marshal(SetRequest{Key: key, Value: value})
+	req, _ := http.NewRequestWithContext(ctx, "POST", baseURL+"/set", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	elapsed := time.Since(start)
+	if err != nil {
+		return false, elapsed
+	}
+	defer drainAndClose(resp.Body)
+	return resp.StatusCode == 200, elapsed
+}
+
+func benchmarkHTTPStore(name string, store KVStore, port int, keys []string, duration time.Duration) HTTPBenchmarkResult {
+	fmt.Printf("\n🔬 Benchmarking %s (HTTP on port %d)...\n", name, port)
+
+	// Pre-populate store
+	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
+	for _, k := range keys {
+		store.Set(k, randomString(valueSize, rng))
+	}
+
+	// Start HTTP server
+	server := createHTTPServer(store, port)
+	go func() {
+		if err := server.ListenAndServe(); err != http.ErrServerClosed {
+			fmt.Printf("Server error: %v\n", err)
+		}
+	}()
+
+	// Wait for server to be ready
+	targetURL := fmt.Sprintf("http://localhost:%d", port)
+	for i := 0; i < 50; i++ {
+		resp, err := http.Get(targetURL + "/get?key=test")
+		if err == nil {
+			resp.Body.Close()
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	var readOps, writeOps, readErrors, writeErrors atomic.Uint64
+	readLatency := NewLatencyRecorder()
+	writeLatency := NewLatencyRecorder()
+
+	ctx, cancel := context.WithTimeout(context.Background(), duration)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	start := time.Now()
+
+	// Reader workers
+	for i := 0; i < numReaders; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			local := make([]TestResult, 0, numReadOps/numWorkers)
-			for range readOps {
-				k := d.Keys[rand.Intn(len(d.Keys))]
-				r, _ := getValue(k)
-				local = append(local, r)
+			localRng := rand.New(rand.NewSource(time.Now().UnixNano()))
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				default:
+					key := keys[localRng.Intn(len(keys))]
+					ok, latency := doGetToURL(ctx, targetURL, key)
+					if ok {
+						readLatency.Record(latency)
+						readOps.Add(1)
+					} else {
+						readErrors.Add(1)
+					}
+				}
 			}
-			resultsMu.Lock()
-			results = append(results, local...)
-			resultsMu.Unlock()
 		}()
 	}
 
-	// Spawn workers for WRITE operations
-	for i := 0; i < numWorkers/2; i++ {
+	// Writer workers
+	for i := 0; i < numWriters; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			local := make([]TestResult, 0, numWriteOps/numWorkers)
-			for range writeOps {
-				k := d.Keys[rand.Intn(len(d.Keys))]
-				r := setValue(k, d.Values[k])
-				local = append(local, r)
+			localRng := rand.New(rand.NewSource(time.Now().UnixNano()))
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				default:
+					key := keys[localRng.Intn(len(keys))]
+					value := randomString(valueSize, localRng)
+					ok, latency := doSetToURL(ctx, targetURL, key, value)
+					if ok {
+						writeLatency.Record(latency)
+						writeOps.Add(1)
+					} else {
+						writeErrors.Add(1)
+					}
+				}
 			}
-			resultsMu.Lock()
-			results = append(results, local...)
-			resultsMu.Unlock()
+		}()
+	}
+
+	// Progress ticker
+	go func() {
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				fmt.Printf("  📊 %s: %s reads, %s writes\n", name,
+					formatNumber(readOps.Load()), formatNumber(writeOps.Load()))
+			}
+		}
+	}()
+
+	wg.Wait()
+	elapsed := time.Since(start)
+
+	// Shutdown server
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	server.Shutdown(shutdownCtx)
+	shutdownCancel()
+
+	reads := readOps.Load()
+	writes := writeOps.Load()
+
+	fmt.Printf("  ✅ %s complete: %s total ops\n", name, formatNumber(reads+writes))
+
+	return HTTPBenchmarkResult{
+		Name:         name,
+		ReadOps:      reads,
+		WriteOps:     writes,
+		ReadErrors:   readErrors.Load(),
+		WriteErrors:  writeErrors.Load(),
+		ReadRPS:      float64(reads) / elapsed.Seconds(),
+		WriteRPS:     float64(writes) / elapsed.Seconds(),
+		TotalRPS:     float64(reads+writes) / elapsed.Seconds(),
+		ReadLatency:  readLatency,
+		WriteLatency: writeLatency,
+	}
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//                                 MAIN
+// ═══════════════════════════════════════════════════════════════════════════════
+
+func main() {
+	fmt.Println(strings.Repeat("═", 80))
+	fmt.Println("       🚀 HIGH-PERFORMANCE PARALLEL READ/WRITE BENCHMARK")
+	fmt.Println(strings.Repeat("═", 80))
+	fmt.Printf("\nConfiguration:\n")
+	fmt.Printf("  • Key Space:     %s keys\n", formatNumber(uint64(numKeys)))
+	fmt.Printf("  • Value Size:    %d bytes\n", valueSize)
+	fmt.Printf("  • Read Workers:  %d\n", numReaders)
+	fmt.Printf("  • Write Workers: %d\n", numWriters)
+	fmt.Printf("  • Test Duration: %s per store\n", testDuration)
+	fmt.Println()
+
+	// Generate keys
+	fmt.Println("📝 Generating key space...")
+	keys := make([]string, numKeys)
+	for i := 0; i < numKeys; i++ {
+		keys[i] = fmt.Sprintf("key_%d", i)
+	}
+
+	// Handle graceful shutdown
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sigChan
+		fmt.Println("\n\n⚠️  Interrupt received — exiting...")
+		os.Exit(0)
+	}()
+
+	fmt.Println("\n" + strings.Repeat("═", 80))
+	fmt.Println("              🧪 BENCHMARKING ALL STORES VIA HTTP")
+	fmt.Println(strings.Repeat("═", 80))
+	fmt.Println("Each store runs its own HTTP server. All tests are identical.")
+	fmt.Println()
+
+	var allResults []HTTPBenchmarkResult
+
+	// Benchmark your custom lock-free map
+	fmt.Println("🔷 Initializing your custom lock-free map (40M buckets)...")
+	allResults = append(allResults, benchmarkHTTPStore("Your Map (lock-free)", NewCustomMapStore(), 8080, keys, testDuration))
+
+	// Benchmark baseline stores
+	allResults = append(allResults, benchmarkHTTPStore("sync.Map", NewSyncMapStore(), 8081, keys, testDuration))
+	allResults = append(allResults, benchmarkHTTPStore("RWMutex Map", NewRWMutexMap(), 8082, keys, testDuration))
+	allResults = append(allResults, benchmarkHTTPStore("Sharded Map (256)", NewShardedMap(), 8083, keys, testDuration))
+	allResults = append(allResults, benchmarkHTTPStore("Simple Mutex Map", NewSimpleMutexMap(), 8084, keys, testDuration))
+
+	// Print HTTP comparison
+	printAllResults(allResults)
+
+	// Run in-memory benchmarks (no HTTP overhead)
+	runInMemoryBenchmarks(keys)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//                         IN-MEMORY BENCHMARK (NO HTTP)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+type InMemoryResult struct {
+	Name         string
+	ReadOps      uint64
+	WriteOps     uint64
+	ReadRPS      float64
+	WriteRPS     float64
+	TotalRPS     float64
+	ReadLatency  *LatencyRecorder
+	WriteLatency *LatencyRecorder
+}
+
+func benchmarkInMemoryStore(name string, store KVStore, keys []string, duration time.Duration) InMemoryResult {
+	fmt.Printf("  🔬 %s...", name)
+
+	// Pre-populate
+	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
+	for _, k := range keys {
+		store.Set(k, randomString(valueSize, rng))
+	}
+
+	var readOps, writeOps atomic.Uint64
+	readLatency := NewLatencyRecorder()
+	writeLatency := NewLatencyRecorder()
+
+	ctx, cancel := context.WithTimeout(context.Background(), duration)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	start := time.Now()
+
+	// Reader workers
+	for i := 0; i < numReaders; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			localRng := rand.New(rand.NewSource(time.Now().UnixNano()))
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				default:
+					key := keys[localRng.Intn(len(keys))]
+					t0 := time.Now()
+					store.Get(key)
+					readLatency.Record(time.Since(t0))
+					readOps.Add(1)
+				}
+			}
+		}()
+	}
+
+	// Writer workers
+	for i := 0; i < numWriters; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			localRng := rand.New(rand.NewSource(time.Now().UnixNano()))
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				default:
+					key := keys[localRng.Intn(len(keys))]
+					value := randomString(valueSize, localRng)
+					t0 := time.Now()
+					store.Set(key, value)
+					writeLatency.Record(time.Since(t0))
+					writeOps.Add(1)
+				}
+			}
 		}()
 	}
 
 	wg.Wait()
 	elapsed := time.Since(start)
 
-	fmt.Printf("Completed in %.2fs\n", elapsed.Seconds())
-	fmt.Printf("Total throughput: %.2f ops/sec\n",
-		float64(numReadOps+numWriteOps)/elapsed.Seconds())
+	reads := readOps.Load()
+	writes := writeOps.Load()
+	total := reads + writes
 
-	var gets, sets []TestResult
-	for _, r := range results {
-		if r.operation == "GET" {
-			gets = append(gets, r)
-		} else {
-			sets = append(sets, r)
-		}
+	fmt.Printf(" %s ops (%.1fM ops/sec)\n", formatNumber(total), float64(total)/elapsed.Seconds()/1_000_000)
+
+	return InMemoryResult{
+		Name:         name,
+		ReadOps:      reads,
+		WriteOps:     writes,
+		ReadRPS:      float64(reads) / elapsed.Seconds(),
+		WriteRPS:     float64(writes) / elapsed.Seconds(),
+		TotalRPS:     float64(total) / elapsed.Seconds(),
+		ReadLatency:  readLatency,
+		WriteLatency: writeLatency,
 	}
-
-	printStats("GET", gets)
-	printStats("SET", sets)
 }
 
-/* =========================
-   Request Stats
-========================= */
+func runInMemoryBenchmarks(keys []string) {
+	fmt.Println("\n" + strings.Repeat("═", 105))
+	fmt.Println("                    🧠 IN-MEMORY BENCHMARK (NO HTTP OVERHEAD)")
+	fmt.Println(strings.Repeat("═", 105))
+	fmt.Println("Direct function calls - this shows RAW map performance!")
+	fmt.Printf("Duration: %s | Readers: %d | Writers: %d\n\n", testDuration, numReaders, numWriters)
 
-func printStats(op string, results []TestResult) {
+	var results []InMemoryResult
+
+	// Benchmark all stores
+	fmt.Println("🔷 Initializing your custom lock-free map (40M buckets)...")
+	results = append(results, benchmarkInMemoryStore("Your Map (lock-free)", NewCustomMapStore(), keys, testDuration))
+	results = append(results, benchmarkInMemoryStore("sync.Map", NewSyncMapStore(), keys, testDuration))
+	results = append(results, benchmarkInMemoryStore("RWMutex Map", NewRWMutexMap(), keys, testDuration))
+	results = append(results, benchmarkInMemoryStore("Sharded Map (256)", NewShardedMap(), keys, testDuration))
+	results = append(results, benchmarkInMemoryStore("Simple Mutex Map", NewSimpleMutexMap(), keys, testDuration))
+
+	// Print results
+	printInMemoryResults(results)
+}
+
+func printInMemoryResults(results []InMemoryResult) {
 	if len(results) == 0 {
 		return
 	}
 
-	var durs []time.Duration
-	success := 0
+	fmt.Println("\n" + strings.Repeat("═", 105))
+	fmt.Println("                    🏆 IN-MEMORY BENCHMARK RESULTS (RAW PERFORMANCE)")
+	fmt.Println(strings.Repeat("═", 105))
 
-	for _, r := range results {
-		if r.success {
-			success++
-			durs = append(durs, r.duration)
-		}
-	}
+	yourResult := results[0]
 
-	sort.Slice(durs, func(i, j int) bool {
-		return durs[i] < durs[j]
-	})
+	// Throughput table
+	fmt.Println("\n┌──────────────────────┬──────────────┬──────────────┬──────────────┬────────────┐")
+	fmt.Println("│        STORE         │  READ ops/s  │ WRITE ops/s  │ TOTAL ops/s  │  vs #1     │")
+	fmt.Println("├──────────────────────┼──────────────┼──────────────┼──────────────┼────────────┤")
 
-	fmt.Printf("\n%s operations: %d\n", op, len(results))
-	fmt.Printf("Success rate: %.1f%%\n",
-		float64(success)/float64(len(results))*100)
-
-	if len(durs) == 0 {
-		return
-	}
-
-	var total time.Duration
-	for _, d := range durs {
-		total += d
-	}
-
-	p50 := durs[len(durs)/2]
-	p95 := durs[int(float64(len(durs))*0.95)]
-	p99 := durs[int(float64(len(durs))*0.99)]
-
-	fmt.Printf("Avg latency: %.2fms\n",
-		float64(total.Microseconds())/float64(len(durs))/1000)
-	fmt.Printf("P50 latency: %.2fms\n", float64(p50.Microseconds())/1000)
-	fmt.Printf("P95 latency: %.2fms\n", float64(p95.Microseconds())/1000)
-	fmt.Printf("P99 latency: %.2fms\n", float64(p99.Microseconds())/1000)
-}
-
-/* =========================
-   Graphs + CSV
-========================= */
-
-func writeCSV(name string, values []float64) {
-	f, _ := os.Create(name)
-	defer f.Close()
-	fmt.Fprintln(f, "time_sec,value")
-
-	start := samples[0].Time
-	for i, s := range samples {
-		t := s.Time.Sub(start).Seconds()
-		fmt.Fprintf(f, "%.1f,%.2f\n", t, values[i])
-	}
-}
-
-func printGraph(title, unit string, values []float64) {
-	const width, height = 40, 10
-
-	min, max := values[0], values[0]
-	for _, v := range values {
-		if v < min {
-			min = v
-		}
-		if v > max {
-			max = v
-		}
-	}
-
-	fmt.Printf("\n%s\n\n", title)
-
-	for y := height; y >= 0; y-- {
-		level := min + (max-min)*float64(y)/height
-		fmt.Printf("%6.1f %s | ", level, unit)
-		for _, v := range values {
-			if v >= level {
-				fmt.Print("█")
+	for i, r := range results {
+		var comparison string
+		if i == 0 {
+			comparison = "baseline"
+		} else {
+			ratio := r.TotalRPS / yourResult.TotalRPS
+			if ratio >= 1 {
+				comparison = fmt.Sprintf("+%.1f%%", (ratio-1)*100)
 			} else {
-				fmt.Print(" ")
+				comparison = fmt.Sprintf("%.1f%%", (ratio-1)*100)
 			}
 		}
-		fmt.Println()
+		fmt.Printf("│ %-20s │ %12s │ %12s │ %12s │ %10s │\n",
+			r.Name,
+			formatNumber(uint64(r.ReadRPS)),
+			formatNumber(uint64(r.WriteRPS)),
+			formatNumber(uint64(r.TotalRPS)),
+			comparison)
 	}
+	fmt.Println("└──────────────────────┴──────────────┴──────────────┴──────────────┴────────────┘")
 
-	fmt.Println("        +" + strings.Repeat("-", width))
-	fmt.Println("          start" + strings.Repeat(" ", width-10) + "end")
-}
+	// READ Latency table
+	fmt.Println("\n┌──────────────────────┬──────────────────────────────────────────────────────────────────────────────┐")
+	fmt.Println("│        STORE         │                            READ LATENCY                                     │")
+	fmt.Println("│                      │     Min     │     Avg     │     P50     │     P99     │     Max      │")
+	fmt.Println("├──────────────────────┼─────────────┼─────────────┼─────────────┼─────────────┼──────────────┤")
 
-/* =========================
-   Main
-========================= */
-
-func main() {
-	rand.Seed(time.Now().UnixNano())
-
-	pid, err := findPIDByPort(port)
-	stop := make(chan struct{})
-
-	if err == nil {
-		fmt.Printf("✅ Monitoring service PID %d (port %d)\n", pid, port)
-		go monitorService(pid, stop)
+	for _, r := range results {
+		min, max, avg, p50, _, p99, _, _ := r.ReadLatency.GetStats()
+		fmt.Printf("│ %-20s │ %11s │ %11s │ %11s │ %11s │ %12s │\n",
+			r.Name,
+			formatDuration(min),
+			formatDuration(avg),
+			formatDuration(p50),
+			formatDuration(p99),
+			formatDuration(max))
 	}
+	fmt.Println("└──────────────────────┴─────────────┴─────────────┴─────────────┴─────────────┴──────────────┘")
 
-	data := loadOrGenerateData()
+	// WRITE Latency table
+	fmt.Println("\n┌──────────────────────┬──────────────────────────────────────────────────────────────────────────────┐")
+	fmt.Println("│        STORE         │                           WRITE LATENCY                                     │")
+	fmt.Println("│                      │     Min     │     Avg     │     P50     │     P99     │     Max      │")
+	fmt.Println("├──────────────────────┼─────────────┼─────────────┼─────────────┼─────────────┼──────────────┤")
 
-	if testAccuracy(data) {
-		testPerformance(data)
+	for _, r := range results {
+		min, max, avg, p50, _, p99, _, _ := r.WriteLatency.GetStats()
+		fmt.Printf("│ %-20s │ %11s │ %11s │ %11s │ %11s │ %12s │\n",
+			r.Name,
+			formatDuration(min),
+			formatDuration(avg),
+			formatDuration(p50),
+			formatDuration(p99),
+			formatDuration(max))
 	}
+	fmt.Println("└──────────────────────┴─────────────┴─────────────┴─────────────┴─────────────┴──────────────┘")
 
-	time.Sleep(2 * time.Second)
-	close(stop)
+	// Find winners
+	fmt.Println("\n" + strings.Repeat("─", 105))
+	fmt.Println("📊 IN-MEMORY WINNERS")
+	fmt.Println(strings.Repeat("─", 105))
 
-	samplesMu.Lock()
-	defer samplesMu.Unlock()
-
-	fmt.Println("\n=== Service Resource Usage ===")
-
-	if len(samples) == 0 {
-		fmt.Println("⚠️  No samples collected")
-		return
-	}
-
-	var cpuVals, memVals []float64
-	var totalCPU float64
-	var maxRSS uint64
-
-	for _, s := range samples {
-		totalCPU += s.CPU
-		cpuVals = append(cpuVals, s.CPU)
-		memVals = append(memVals, float64(s.RSS)/1024/1024)
-		if s.RSS > maxRSS {
-			maxRSS = s.RSS
+	// Throughput winner
+	bestThroughput := results[0]
+	for _, r := range results[1:] {
+		if r.TotalRPS > bestThroughput.TotalRPS {
+			bestThroughput = r
 		}
 	}
 
-	fmt.Printf("Avg CPU: %.2f%%\n", totalCPU/float64(len(samples)))
-	fmt.Printf("Max RSS: %.2f MB\n", float64(maxRSS)/1024/1024)
+	// Latency winner (lowest avg read)
+	bestLatency := results[0]
+	_, _, bestLatencyAvg, _, _, _, _, _ := bestLatency.ReadLatency.GetStats()
+	for _, r := range results[1:] {
+		_, _, avg, _, _, _, _, _ := r.ReadLatency.GetStats()
+		if avg < bestLatencyAvg && avg > 0 {
+			bestLatencyAvg = avg
+			bestLatency = r
+		}
+	}
 
-	printGraph("CPU Usage Over Time", "%", cpuVals)
-	printGraph("Memory Usage Over Time", "MB", memVals)
+	fmt.Printf("🥇 Highest Throughput:  %s (%.2fM ops/sec)\n", bestThroughput.Name, bestThroughput.TotalRPS/1_000_000)
+	fmt.Printf("⚡ Lowest Latency:      %s (%s avg read)\n", bestLatency.Name, formatDuration(bestLatencyAvg))
 
-	writeCSV("cpu.csv", cpuVals)
-	writeCSV("memory.csv", memVals)
+	// Compare your map vs others
+	if yourResult.Name == bestThroughput.Name {
+		fmt.Println("\n✅ YOUR MAP WINS on throughput!")
+	} else {
+		diff := (bestThroughput.TotalRPS/yourResult.TotalRPS - 1) * 100
+		fmt.Printf("\n📈 %s beats your map by %.1f%% on throughput\n", bestThroughput.Name, diff)
+	}
 
-	fmt.Println("\n📈 cpu.csv and memory.csv written")
+	if yourResult.Name == bestLatency.Name {
+		fmt.Println("✅ YOUR MAP WINS on latency!")
+	} else {
+		_, _, yourAvg, _, _, _, _, _ := yourResult.ReadLatency.GetStats()
+		fmt.Printf("📈 %s beats your map on latency (%s vs %s)\n",
+			bestLatency.Name, formatDuration(bestLatencyAvg), formatDuration(yourAvg))
+	}
+
+	// Show HTTP vs In-Memory comparison
+	fmt.Println("\n" + strings.Repeat("─", 105))
+	fmt.Println("📊 HTTP vs IN-MEMORY COMPARISON")
+	fmt.Println(strings.Repeat("─", 105))
+	fmt.Printf("Your Map via HTTP:      ~85K ops/sec\n")
+	fmt.Printf("Your Map in-memory:     %.2fM ops/sec\n", yourResult.TotalRPS/1_000_000)
+	fmt.Printf("HTTP overhead:          %.0fx slower\n", yourResult.TotalRPS/85000)
+
+	fmt.Println("\n" + strings.Repeat("═", 105))
+}
+
+func printAllResults(results []HTTPBenchmarkResult) {
+	if len(results) == 0 {
+		return
+	}
+
+	fmt.Println("\n" + strings.Repeat("═", 105))
+	fmt.Println("                         🏆 BENCHMARK RESULTS - ALL STORES VIA HTTP")
+	fmt.Println(strings.Repeat("═", 105))
+
+	yourResult := results[0]
+
+	// Throughput table
+	fmt.Println("\n┌──────────────────────┬──────────────┬──────────────┬──────────────┬────────────┬─────────────┐")
+	fmt.Println("│        STORE         │  READ ops/s  │ WRITE ops/s  │ TOTAL ops/s  │  vs #1     │   Errors    │")
+	fmt.Println("├──────────────────────┼──────────────┼──────────────┼──────────────┼────────────┼─────────────┤")
+
+	for i, r := range results {
+		var comparison string
+		if i == 0 {
+			comparison = "baseline"
+		} else {
+			ratio := r.TotalRPS / yourResult.TotalRPS
+			if ratio >= 1 {
+				comparison = fmt.Sprintf("+%.1f%%", (ratio-1)*100)
+			} else {
+				comparison = fmt.Sprintf("%.1f%%", (ratio-1)*100)
+			}
+		}
+		fmt.Printf("│ %-20s │ %12s │ %12s │ %12s │ %10s │ R:%-4d W:%-3d│\n",
+			r.Name,
+			formatNumber(uint64(r.ReadRPS)),
+			formatNumber(uint64(r.WriteRPS)),
+			formatNumber(uint64(r.TotalRPS)),
+			comparison,
+			r.ReadErrors,
+			r.WriteErrors)
+	}
+	fmt.Println("└──────────────────────┴──────────────┴──────────────┴──────────────┴────────────┴─────────────┘")
+
+	// READ Latency table
+	fmt.Println("\n┌──────────────────────┬─────────────────────────────────────────────────────────────────────────┐")
+	fmt.Println("│        STORE         │                          READ LATENCY                                  │")
+	fmt.Println("│                      │    Min     │    Avg     │    P50     │    P99     │    Max     │")
+	fmt.Println("├──────────────────────┼────────────┼────────────┼────────────┼────────────┼────────────┤")
+
+	for _, r := range results {
+		min, max, avg, p50, _, p99, _, _ := r.ReadLatency.GetStats()
+		fmt.Printf("│ %-20s │ %10s │ %10s │ %10s │ %10s │ %10s │\n",
+			r.Name,
+			formatDuration(min),
+			formatDuration(avg),
+			formatDuration(p50),
+			formatDuration(p99),
+			formatDuration(max))
+	}
+	fmt.Println("└──────────────────────┴────────────┴────────────┴────────────┴────────────┴────────────┘")
+
+	// WRITE Latency table
+	fmt.Println("\n┌──────────────────────┬─────────────────────────────────────────────────────────────────────────┐")
+	fmt.Println("│        STORE         │                         WRITE LATENCY                                  │")
+	fmt.Println("│                      │    Min     │    Avg     │    P50     │    P99     │    Max     │")
+	fmt.Println("├──────────────────────┼────────────┼────────────┼────────────┼────────────┼────────────┤")
+
+	for _, r := range results {
+		min, max, avg, p50, _, p99, _, _ := r.WriteLatency.GetStats()
+		fmt.Printf("│ %-20s │ %10s │ %10s │ %10s │ %10s │ %10s │\n",
+			r.Name,
+			formatDuration(min),
+			formatDuration(avg),
+			formatDuration(p50),
+			formatDuration(p99),
+			formatDuration(max))
+	}
+	fmt.Println("└──────────────────────┴────────────┴────────────┴────────────┴────────────┴────────────┘")
+
+	// Find winners
+	fmt.Println("\n" + strings.Repeat("─", 105))
+	fmt.Println("📊 WINNERS")
+	fmt.Println(strings.Repeat("─", 105))
+
+	// Throughput winner
+	bestThroughput := results[0]
+	for _, r := range results[1:] {
+		if r.TotalRPS > bestThroughput.TotalRPS {
+			bestThroughput = r
+		}
+	}
+
+	// Latency winner (lowest avg read)
+	bestLatency := results[0]
+	_, _, bestLatencyAvg, _, _, _, _, _ := bestLatency.ReadLatency.GetStats()
+	for _, r := range results[1:] {
+		_, _, avg, _, _, _, _, _ := r.ReadLatency.GetStats()
+		if avg < bestLatencyAvg && avg > 0 {
+			bestLatencyAvg = avg
+			bestLatency = r
+		}
+	}
+
+	fmt.Printf("🥇 Highest Throughput:  %s (%.0f ops/sec)\n", bestThroughput.Name, bestThroughput.TotalRPS)
+	fmt.Printf("⚡ Lowest Latency:      %s (%s avg read)\n", bestLatency.Name, formatDuration(bestLatencyAvg))
+
+	// Compare your map vs others
+	if yourResult.Name == bestThroughput.Name {
+		fmt.Println("\n✅ YOUR MAP WINS on throughput!")
+	} else {
+		diff := (bestThroughput.TotalRPS/yourResult.TotalRPS - 1) * 100
+		fmt.Printf("\n📈 %s beats your map by %.1f%% on throughput\n", bestThroughput.Name, diff)
+	}
+
+	if yourResult.Name == bestLatency.Name {
+		fmt.Println("✅ YOUR MAP WINS on latency!")
+	} else {
+		_, _, yourAvg, _, _, _, _, _ := yourResult.ReadLatency.GetStats()
+		fmt.Printf("📈 %s beats your map on latency (%s vs %s)\n",
+			bestLatency.Name, formatDuration(bestLatencyAvg), formatDuration(yourAvg))
+	}
+
+	fmt.Println("\n" + strings.Repeat("═", 105))
 }

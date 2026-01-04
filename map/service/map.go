@@ -1,37 +1,56 @@
 package service
 
 import (
-	m "custommap/map"
 	"errors"
-	"fmt"
-	"hash/fnv"
-	"sync"
-	"time"
+	"sync/atomic"
+
+	"github.com/cespare/xxhash/v2"
+
+	m "custommap/map"
+)
+
+const (
+	initialBuckets   = 8
+	bucketGrowFactor = 8
+	maxChainLength   = 4
 )
 
 type Impl[T any] struct {
-	Active *Map[T]
+	active           atomic.Pointer[Map[T]]
+	secondary        atomic.Pointer[Map[T]]
+	TransferProgress atomic.Pointer[TransferProgress]
+}
+
+type TransferProgress struct {
+	TransferMap         []int64
+	IsSecondaryMapReady bool
 }
 
 type Map[T any] struct {
-	len  int
-	rows []*Row[T]
+	Len       int
+	RowLength []atomic.Int64
+	rows      []*Row[T]
+}
+
+type Row[T any] struct {
+	Len   atomic.Int64
+	Items atomic.Pointer[Item[T]]
 }
 
 func NewImpl[T any]() *Impl[T] {
-	go func() {
-		for {
-			time.Sleep(5 * time.Second)
-			fmt.Println(maxLength)
-		}
-
-	}()
-	return &Impl[T]{
-		Active: &Map[T]{
-			len:  1000000,
-			rows: make([]*Row[T], 1000000),
-		},
+	i := &Impl[T]{}
+	activeMap := &Map[T]{
+		Len:  initialBuckets,
+		rows: make([]*Row[T], initialBuckets),
 	}
+	for index := range activeMap.rows {
+		newRow := &Row[T]{}
+		newRow.Items.Store(&Item[T]{})
+		newRow.Len.Add(1)
+		activeMap.rows[index] = newRow
+	}
+	i.active.Store(activeMap)
+	return i
 }
 
 var notFound = errors.New("not Found")
@@ -41,73 +60,140 @@ func assertImpl[T any]() {
 }
 
 type Item[T any] struct {
-	Value T
+	Value atomic.Pointer[T]
 	Key   string
+	Hash  uint64
+	Next  atomic.Pointer[Item[T]]
 }
 
-type Row[T any] struct {
-	End    *Item[T]
-	Hashes []uint64
-	Keys   []string
-	Items  []*Item[T]
-	Size   int
-	sync.Mutex
-}
-
-var maxLength int
-
-func (r *Row[T]) insert(item *Item[T]) {
-	r.Lock()
-	defer r.Unlock()
-	r.Items = append(r.Items, item)
-	maxLength = max(len(r.Items), maxLength)
-	r.Keys = append(r.Keys, item.Key)
-	r.Hashes = append(r.Hashes, hashString(item.Key))
-}
-
-func hashString(s string) uint64 {
-	h := fnv.New64a()
-	h.Write([]byte(s))
-	return h.Sum64()
+func (i *Item[T]) copy() *Item[T] {
+	newItem := &Item[T]{
+		Key:  i.Key,
+		Hash: i.Hash,
+	}
+	newItem.Value.Store(i.Value.Load())
+	return newItem
 }
 
 func (i *Impl[T]) Get(key string) (T, error) {
-	hash := i.hashFunction(key)
-	row := i.Active.rows[hash]
-	if row == nil {
-		var zero T
-		return zero, notFound
-	}
-	if row.Items == nil {
-		var zero T
-		return zero, notFound
-	}
-	hashKey := hashString(key)
-	for i := range row.Hashes {
-		if row.Hashes[i] == hashKey && row.Keys[i] == key {
-			return row.Items[i].Value, nil
+	hash := xxhash.Sum64String(key)
+	currentMap := i.active.Load()
+	bucket := int(hash % uint64(currentMap.Len))
+	item := currentMap.rows[bucket].Items.Load()
+	for item != nil {
+		if item.Hash == hash && item.Key == key {
+			return *item.Value.Load(), nil
 		}
+		item = item.Next.Load()
 	}
 	var zero T
 	return zero, notFound
 }
 
 func (i *Impl[T]) Put(key string, value T) {
-	hash := i.hashFunction(key)
-	if i.Active.rows[hash] == nil {
-		i.Active.rows[hash] = &Row[T]{}
+	hash := xxhash.Sum64String(key)
+
+	for {
+		currentActive := i.active.Load()
+		bucket := int(hash % uint64(currentActive.Len))
+
+		newItem := &Item[T]{Key: key, Hash: hash}
+		newItem.Value.Store(&value)
+		i.addToMapWithBucket(currentActive, bucket, newItem)
+
+		if tp := i.TransferProgress.Load(); tp != nil && tp.IsSecondaryMapReady {
+			if currentSecondary := i.secondary.Load(); currentSecondary != nil {
+				secondaryBucket := int(hash % uint64(currentSecondary.Len))
+				secondaryItem := &Item[T]{Key: key, Hash: hash}
+				secondaryItem.Value.Store(&value)
+				i.addToMapWithBucket(currentSecondary, secondaryBucket, secondaryItem)
+			}
+		}
+
+		if i.active.Load() == currentActive {
+			return
+		}
 	}
-	i.Active.rows[hash].insert(&Item[T]{Value: value, Key: key})
 }
 
-func (i *Impl[T]) hashFunction(key string) int {
-	var hash int
-	for i := 0; i < len(key); i++ {
-		hash = hash*31 + int(key[i])
+func (i *Impl[T]) addToMapWithBucket(currentMap *Map[T], bucket int, newItem *Item[T]) {
+	item := currentMap.rows[bucket].Items.Load()
+
+	for item.Next.Load() != nil {
+		if item.Hash == newItem.Hash && item.Key == newItem.Key {
+			item.Value.Store(newItem.Value.Load())
+			return
+		}
+		item = item.Next.Load()
 	}
-	hash = hash % i.Active.len
-	if hash < 0 {
-		return -hash
+	if item.Hash == newItem.Hash && item.Key == newItem.Key {
+		item.Value.Store(newItem.Value.Load())
+		return
 	}
-	return hash
+
+	for !item.Next.CompareAndSwap(nil, newItem) {
+		newNext := item.Next.Load()
+		if newNext != nil {
+			item = newNext
+		}
+	}
+	if currentMap.rows[bucket].Len.Add(1) >= maxChainLength {
+		go i.IncreaseBucketCount(i.active.Load().Len * bucketGrowFactor)
+	}
+}
+
+func (i *Impl[T]) addToMap(currentMap *Map[T], newItem *Item[T]) {
+	if currentMap == nil {
+		return
+	}
+	bucket := int(newItem.Hash % uint64(currentMap.Len))
+	i.addToMapWithBucket(currentMap, bucket, newItem)
+}
+
+func (i *Impl[T]) IncreaseBucketCount(newBucketCount int) {
+	if !i.TransferProgress.CompareAndSwap(nil, &TransferProgress{}) {
+		return
+	}
+	currentActive := i.active.Load()
+	if currentActive.Len >= newBucketCount {
+		i.TransferProgress.Store(nil)
+		return
+	}
+
+	newSecondary := &Map[T]{
+		Len:  newBucketCount,
+		rows: make([]*Row[T], newBucketCount),
+	}
+	for index := range newSecondary.rows {
+		newRow := &Row[T]{}
+		newRow.Items.Store(&Item[T]{})
+		newRow.Len.Add(1)
+		newSecondary.rows[index] = newRow
+	}
+	i.secondary.Store(newSecondary)
+	i.TransferProgress.Store(&TransferProgress{
+		IsSecondaryMapReady: true,
+	})
+
+	initMap := make([]int64, currentActive.Len)
+	for idx, row := range currentActive.rows {
+		initMap[idx] = row.Len.Load()
+	}
+
+	i.TransferProgress.Store(&TransferProgress{
+		TransferMap:         initMap,
+		IsSecondaryMapReady: true,
+	})
+
+	for index, row := range currentActive.rows {
+		var j int64
+		item := row.Items.Load()
+		for j = 0; j < initMap[index]; j++ {
+			i.addToMap(i.secondary.Load(), item.copy())
+			item = item.Next.Load()
+		}
+	}
+	i.active.Store(i.secondary.Load())
+	i.TransferProgress.Store(nil)
+	i.secondary.Store(nil)
 }
