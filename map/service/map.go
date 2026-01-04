@@ -18,6 +18,7 @@ const (
 type Impl[T any] struct {
 	active           atomic.Pointer[Map[T]]
 	secondary        atomic.Pointer[Map[T]]
+	isResizing       atomic.Bool
 	TransferProgress atomic.Pointer[TransferProgress]
 }
 
@@ -92,21 +93,24 @@ func (i *Impl[T]) Get(key string) (T, error) {
 
 func (i *Impl[T]) Put(key string, value T) {
 	hash := xxhash.Sum64String(key)
+	valuePtr := &value
 
 	for {
 		currentActive := i.active.Load()
 		bucket := int(hash % uint64(currentActive.Len))
 
 		newItem := &Item[T]{Key: key, Hash: hash}
-		newItem.Value.Store(&value)
+		newItem.Value.Store(valuePtr)
 		i.addToMapWithBucket(currentActive, bucket, newItem)
 
-		if tp := i.TransferProgress.Load(); tp != nil && tp.IsSecondaryMapReady {
-			if currentSecondary := i.secondary.Load(); currentSecondary != nil {
-				secondaryBucket := int(hash % uint64(currentSecondary.Len))
-				secondaryItem := &Item[T]{Key: key, Hash: hash}
-				secondaryItem.Value.Store(&value)
-				i.addToMapWithBucket(currentSecondary, secondaryBucket, secondaryItem)
+		if i.isResizing.Load() {
+			if tp := i.TransferProgress.Load(); tp != nil && tp.IsSecondaryMapReady {
+				if currentSecondary := i.secondary.Load(); currentSecondary != nil {
+					secondaryBucket := int(hash % uint64(currentSecondary.Len))
+					secondaryItem := &Item[T]{Key: key, Hash: hash}
+					secondaryItem.Value.Store(valuePtr)
+					i.addToMapWithBucket(currentSecondary, secondaryBucket, secondaryItem)
+				}
 			}
 		}
 
@@ -118,16 +122,17 @@ func (i *Impl[T]) Put(key string, value T) {
 
 func (i *Impl[T]) addToMapWithBucket(currentMap *Map[T], bucket int, newItem *Item[T]) {
 	item := currentMap.rows[bucket].Items.Load()
+	valuePtr := newItem.Value.Load()
 
 	for item.Next.Load() != nil {
 		if item.Hash == newItem.Hash && item.Key == newItem.Key {
-			item.Value.Store(newItem.Value.Load())
+			item.Value.Store(valuePtr)
 			return
 		}
 		item = item.Next.Load()
 	}
 	if item.Hash == newItem.Hash && item.Key == newItem.Key {
-		item.Value.Store(newItem.Value.Load())
+		item.Value.Store(valuePtr)
 		return
 	}
 
@@ -154,8 +159,11 @@ func (i *Impl[T]) IncreaseBucketCount(newBucketCount int) {
 	if !i.TransferProgress.CompareAndSwap(nil, &TransferProgress{}) {
 		return
 	}
+	i.isResizing.Store(true)
+
 	currentActive := i.active.Load()
 	if currentActive.Len >= newBucketCount {
+		i.isResizing.Store(false)
 		i.TransferProgress.Store(nil)
 		return
 	}
@@ -194,6 +202,7 @@ func (i *Impl[T]) IncreaseBucketCount(newBucketCount int) {
 		}
 	}
 	i.active.Store(i.secondary.Load())
+	i.isResizing.Store(false)
 	i.TransferProgress.Store(nil)
 	i.secondary.Store(nil)
 }
